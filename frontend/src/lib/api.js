@@ -51,18 +51,53 @@ export async function getComments(threadId) {
   return res.json();
 }
 
-export function connectWs(lat, lng, radius_km, onEvent) {
-  const ws = new WebSocket(wsUrl());
+// Keep a live connection to the server for as long as the page is open. Phones
+// and flaky networks drop connections without warning, so whenever that happens
+// we dial again, and tell the page each time we get through so it can fetch
+// whatever it missed in the meantime.
+export function connectLive(getArea, onEvent, onConnect) {
+  let ws = null;
+  let retryTimer = null;
+  let retryDelay = 1000; // ms; doubles after each failure, capped at 30s
 
-  ws.onopen = () => {
-    ws.send(JSON.stringify({ lat, lng, radius_km }));
-  };
+  // Tell the server which area we want to hear about.
+  function sendArea() {
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(getArea()));
+  }
 
-  ws.onmessage = (e) => {
-    try {
-      onEvent(JSON.parse(e.data));
-    } catch {}
-  };
+  // Drop the current socket without triggering its own retry.
+  function discard() {
+    clearTimeout(retryTimer);
+    if (!ws) return;
+    ws.onopen = ws.onmessage = ws.onclose = null;
+    ws.close();
+    ws = null;
+  }
 
-  return ws;
+  // Open a fresh connection, replacing any existing one.
+  function reconnect() {
+    discard();
+    ws = new WebSocket(wsUrl());
+
+    ws.onopen = () => {
+      retryDelay = 1000;
+      sendArea();
+      onConnect();
+    };
+
+    ws.onmessage = (e) => {
+      try {
+        onEvent(JSON.parse(e.data));
+      } catch {}
+    };
+
+    // Fires for both clean closes and errors, including a failed first attempt.
+    ws.onclose = () => {
+      retryTimer = setTimeout(reconnect, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 30_000);
+    };
+  }
+
+  reconnect();
+  return { sendArea, reconnect, close: discard };
 }
