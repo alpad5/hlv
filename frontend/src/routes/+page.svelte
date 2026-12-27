@@ -336,7 +336,7 @@
   <!-- Sidebar / controls + compose -->
   <aside>
     <div class="brand">hlv</div>
-    <p class="tagline">habla con quienes están cerca. sin cuentas. sin historial. todo desaparece.</p>
+    <p class="tagline">hablan los vecinos. sin cuentas. sin historial. todo desaparece.</p>
     <a href="/blog" class="blog-link" target="_blank" rel="noopener noreferrer">— blog</a>
     <a href="/como" class="blog-link" target="_blank" rel="noopener noreferrer">— cómo funciona</a>
 
