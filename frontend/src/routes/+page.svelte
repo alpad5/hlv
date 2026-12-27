@@ -12,7 +12,9 @@
   let commentDraft = '';
   let comments = [];
   let posting = false;
+  // Why we have no location: 'blocked', 'unavailable', 'unsupported' or null.
   let locationError = null;
+  let permission = null; // browser's live permission status, where supported
   let retrying = false;
   let postError = false;
   let replyError = false;
@@ -42,21 +44,11 @@
   // Asks the browser for the user's location and initialises the feed and
   // WebSocket connection once granted. Safe to call more than once — e.g.
   // when the user taps the retry button after an initial denial.
-  async function requestLocation() {
+  function requestLocation() {
+    // Never start twice: that would open a second live connection.
+    if (retrying || location) return;
     locationError = null;
     retrying = true;
-
-    // If the browser has permanently blocked location (not just dismissed the
-    // prompt), getCurrentPosition would fire the error callback immediately
-    // with no visible prompt. Detect that early and show actionable copy instead.
-    if (navigator.permissions) {
-      const perm = await navigator.permissions.query({ name: 'geolocation' });
-      if (perm.state === 'denied') {
-        retrying = false;
-        locationError = 'El acceso a la ubicación está bloqueado en tu navegador. Para continuar, restablece el permiso de ubicación en la configuración del sitio e intenta de nuevo.';
-        return;
-      }
-    }
 
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
@@ -70,22 +62,37 @@
         live = connectLive(currentArea, handleWsEvent, resync);
         clockTickInterval = setInterval(() => { clockTick++; }, 30_000);
       },
-      () => {
+      (err) => {
         retrying = false;
-        locationError = 'Suena horrible, pero necesitamos que permitas que el servicio obtenga tu ubicación a través del navegador. Esta ubicación no será almacenada ni asociada a ti de ninguna forma.';
-      }
+        // Refused permission needs different advice than a failed or slow fix.
+        locationError = err.code === err.PERMISSION_DENIED ? 'blocked' : 'unavailable';
+      },
+      // Give up after 15s instead of waiting forever.
+      { timeout: 15_000 }
     );
+  }
+
+  // If the user unblocks location in their browser settings, carry on without
+  // making them reload. Not every browser can report this; retry still works.
+  async function watchPermission() {
+    try {
+      permission = await navigator.permissions.query({ name: 'geolocation' });
+      permission.onchange = () => {
+        if (permission.state !== 'denied') requestLocation();
+      };
+    } catch {}
   }
 
   onMount(() => {
     if (!navigator.geolocation) {
-      locationError = 'Suena horrible, pero necesitamos que permitas que el servicio obtenga tu ubicación a través del navegador. Esta ubicación no será almacenada ni asociada a ti de ninguna forma.';
+      locationError = 'unsupported';
       return;
     }
+    watchPermission();
     requestLocation();
   });
 
-  onDestroy(() => { live?.close(); clearInterval(clockTickInterval); });
+  onDestroy(() => { if (permission) permission.onchange = null; live?.close(); clearInterval(clockTickInterval); });
 
   function currentArea() {
     return { lat: location.lat, lng: location.lng, radius_km: radius };
@@ -329,6 +336,7 @@
   <!-- Sidebar / controls + compose -->
   <aside>
     <div class="brand">hlv</div>
+    <p class="tagline">hablan los vecinos. sin cuentas. sin historial. todo desaparece.</p>
     <a href="/blog" class="blog-link" target="_blank" rel="noopener noreferrer">— blog</a>
     <a href="/como" class="blog-link" target="_blank" rel="noopener noreferrer">— cómo funciona</a>
 
@@ -366,12 +374,29 @@
       {/if}
     </div>
 
+    <!-- No location: say why, how to fix it, and what we do with it. -->
     {#if locationError}
       <div class="location-error">
-        <p class="status error">{locationError}</p>
-        <button class="retry-btn" on:click={requestLocation} disabled={retrying}>
-          {retrying ? '…' : 'intentar de nuevo'}
-        </button>
+        <div class="status error" role="alert">
+          {#if locationError === 'blocked'}
+            <p>tu ubicación está bloqueada. para activarla:</p>
+            <ul>
+              <li>en el navegador, abre los permisos del sitio (icono junto a la dirección) y permite la ubicación.</li>
+              <li>en el teléfono, revisa que el navegador pueda usar la ubicación.</li>
+              <li>si abriste el enlace desde otra app, ábrelo en Safari o Chrome.</li>
+            </ul>
+          {:else if locationError === 'unavailable'}
+            <p>no pudimos ubicarte. revisa tu señal e intenta de nuevo.</p>
+          {:else}
+            <p>este navegador no permite obtener tu ubicación. prueba con Safari o Chrome.</p>
+          {/if}
+        </div>
+        <p class="why">usamos tu ubicación solo para mostrarte lo que se dice cerca. se difumina antes de guardarse. <a href="/como" target="_blank" rel="noopener noreferrer">cómo funciona</a></p>
+        {#if locationError !== 'unsupported'}
+          <button class="retry-btn" on:click={requestLocation} disabled={retrying}>
+            intentar de nuevo
+          </button>
+        {/if}
       </div>
     {:else if !location}
       <p class="status">waiting for location…</p>
@@ -512,6 +537,13 @@
     line-height: 1;
   }
 
+  .tagline {
+    font-size: 12px;
+    color: #777;
+    line-height: 1.5;
+    margin-top: -12px; /* sit close to the brand mark */
+  }
+
   .blog-link {
     font-size: 11px;
     color: #444;
@@ -642,6 +674,11 @@
   .status.error { color: #7a6218; font-style: italic; line-height: 1.6; }
 
   .location-error { display: flex; flex-direction: column; gap: 8px; }
+
+  .status ul { padding-left: 14px; }
+
+  .why { font-size: 12px; color: #777; line-height: 1.6; }
+  .why a { color: #999; }
 
   .retry-btn {
     align-self: flex-start;
