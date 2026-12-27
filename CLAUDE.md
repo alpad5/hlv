@@ -12,7 +12,7 @@ A running local log is kept in `HLV-LOG.md` (gitignored — never committed). At
 
 ## Deploying to production
 
-**Frontend** (Cloudflare Pages → `demo.bavardage.org`):
+**Frontend** (Cloudflare Pages → `hablan.org`):
 ```bash
 cd frontend
 VITE_API_BASE=https://backend-production-fa211.up.railway.app npm run build
@@ -75,9 +75,9 @@ backend/src/
 - `feed:geo` → GEO set (stale entries filtered by checking if thread key exists)
 
 **Expiry rules:**
-- Inactivity TTL: 15 min, reset on each comment
+- Inactivity TTL: 30 min, reset on each comment
 - Hard cap: 60 min from `created_at`
-- TTL on comment = `min(15min, expires_at - now)`, computed atomically in a Lua script in `store.rs`
+- TTL on comment = `min(30min, expires_at - now)`, computed atomically in a Lua script in `store.rs`
 
 **Location privacy — two layers applied at post time:**
 1. Grid snap to ~100m
@@ -140,6 +140,7 @@ When adding new code or modifying existing code, both levels should be present w
 
 ## Planned features
 
+- Zone picker for people who block location: choose an area by hand and browse it read-only, so they can look around without sharing where they are.
 - Typography: reconsider font choice — current is DM Mono (monospace, fits the anonymous/terminal feel). Outfit was a strong proportional candidate worth revisiting if the app's personality shifts toward something warmer or more accessible.
 
 - Radius slider lower limit: consider dropping minimum from 1km → 0.5km for dense areas (0.5km steps). Tradeoff: the 300m Gaussian jitter means ~30% of posts from your immediate vicinity fall outside a 0.5km radius — users might see an empty feed in a crowded spot. Needs thought or a reduced sigma at small radii.
