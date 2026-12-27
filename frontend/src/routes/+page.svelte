@@ -1,21 +1,27 @@
 <script>
   import { onMount, onDestroy, tick } from 'svelte';
-  import { postThread, postComment, getFeed, getComments, connectWs } from '$lib/api.js';
+  import { postThread, postComment, getFeed, getComments, connectLive } from '$lib/api.js';
 
   let threads = [];
   let draft = '';
   let radius = 5;
   let noise = 300;
   let location = null;
-  let ws = null;
+  let live = null;
   let activeThread = null;
   let commentDraft = '';
   let comments = [];
   let posting = false;
   let locationError = null;
   let retrying = false;
+  let postError = false;
+  let replyError = false;
 
-  // Incremented every 30s so that decay bar widths re-evaluate reactively.
+  // IDs of replies already counted. Our own reply reaches us twice (the server's
+  // response and the live broadcast), in either order.
+  const seenComments = new Set();
+
+  // Incremented every 30s so that decay bars and post ages re-evaluate reactively.
   let clockTick = 0;
   let clockTickInterval;
 
@@ -56,8 +62,12 @@
       async (pos) => {
         retrying = false;
         location = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-        threads = await getFeed(location.lat, location.lng, radius);
-        ws = connectWs(location.lat, location.lng, radius, handleWsEvent);
+        try {
+          threads = await getFeed(location.lat, location.lng, radius);
+        } catch {
+          // The live connection below fetches again once it gets through.
+        }
+        live = connectLive(currentArea, handleWsEvent, resync);
         clockTickInterval = setInterval(() => { clockTick++; }, 30_000);
       },
       () => {
@@ -75,39 +85,115 @@
     requestLocation();
   });
 
-  onDestroy(() => { ws?.close(); clearInterval(clockTickInterval); });
+  onDestroy(() => { live?.close(); clearInterval(clockTickInterval); });
+
+  function currentArea() {
+    return { lat: location.lat, lng: location.lng, radius_km: radius };
+  }
+
+  // Coming back to the tab or regaining signal: a phone can leave a dead
+  // connection looking open, so start a new one (which also triggers a resync).
+  function wake() {
+    if (document.visibilityState === 'visible') live?.reconnect();
+  }
+
+  // Fetch what we may have missed while disconnected. Cards already on screen
+  // stay where they are (the server sorts by distance, which would reshuffle
+  // them); unseen threads go on top and expired ones drop out.
+  async function resync() {
+    clockTick++;
+    const askedRadius = radius;
+    const before = new Set(threads.map(t => t.id));
+    let fresh;
+    try {
+      fresh = await getFeed(location.lat, location.lng, askedRadius);
+    } catch {
+      return; // keep what we have; the next reconnect tries again
+    }
+    if (askedRadius !== radius) return; // the radius change fetched its own feed
+
+    const byId = new Map(fresh.map(t => [t.id, t]));
+    const onScreen = new Set(threads.map(t => t.id));
+    const unseen = fresh
+      .filter(t => !onScreen.has(t.id))
+      .sort((a, b) => b.created_at - a.created_at);
+    const kept = threads
+      // A thread that arrived while we were fetching may be missing from the answer.
+      .filter(t => byId.has(t.id) || !before.has(t.id))
+      .map(t => {
+        const f = byId.get(t.id);
+        if (!f) return t;
+        // Counts and activity only grow, so the larger value is the newer one.
+        return {
+          ...f,
+          comment_count: Math.max(f.comment_count, t.comment_count),
+          last_activity: Math.max(f.last_activity, t.last_activity)
+        };
+      });
+    threads = [...unseen, ...kept];
+
+    if (activeThread) {
+      if (threads.some(t => t.id === activeThread.id)) loadComments(activeThread.id);
+      else closeThread();
+    }
+  }
+
+  // Fetch a thread's replies and merge in any that arrived live meanwhile.
+  async function loadComments(threadId) {
+    let fresh;
+    try {
+      fresh = await getComments(threadId);
+    } catch {
+      return;
+    }
+    if (activeThread?.id !== threadId) return; // user moved on while we waited
+    fresh.forEach(c => seenComments.add(c.id));
+    const ids = new Set(fresh.map(c => c.id));
+    comments = [...fresh, ...comments.filter(c => !ids.has(c.id))];
+  }
+
+  // Put a new thread on top, unless we already have it.
+  function addThread(thread) {
+    if (!threads.some(t => t.id === thread.id)) threads = [thread, ...threads];
+  }
+
+  // Count a new reply once, and show it if its thread is open.
+  function addComment(threadId, comment) {
+    if (seenComments.has(comment.id)) return;
+    seenComments.add(comment.id);
+    // Update reply count and reset last_activity so the decay bar refills.
+    threads = threads.map(t =>
+      t.id === threadId
+        ? { ...t, comment_count: t.comment_count + 1, last_activity: Math.floor(Date.now() / 1000) }
+        : t
+    );
+    if (activeThread?.id === threadId) comments = [...comments, comment];
+  }
 
   function handleWsEvent(event) {
     if (event.type === 'new_thread') {
-      threads = [event.data, ...threads];
+      addThread(event.data);
     } else if (event.type === 'new_comment') {
-      // Update reply count and reset last_activity so the decay bar refills.
-      threads = threads.map(t =>
-        t.id === event.thread_id
-          ? { ...t, comment_count: t.comment_count + 1, last_activity: Math.floor(Date.now() / 1000) }
-          : t
-      );
-      // Also append the comment if this thread is currently open
-      if (activeThread?.id === event.thread_id) {
-        comments = [...comments, event.data];
-      }
+      addComment(event.thread_id, event.data);
     } else if (event.type === 'thread_expired') {
       // Remove the expired thread from the feed. If it's currently open,
       // drop back to the feed — the thread is gone and there's nothing to show.
       threads = threads.filter(t => t.id !== event.thread_id);
-      if (activeThread?.id === event.thread_id) {
-        activeThread = null;
-        comments = [];
-      }
+      if (activeThread?.id === event.thread_id) closeThread();
     }
   }
 
+  // Publish a new thread and show it straight away, without waiting for the
+  // live broadcast. On failure the text stays in the box so it can be resent.
   async function submit() {
     if (!draft.trim() || !location || posting) return;
     posting = true;
+    postError = false;
     try {
-      await postThread(draft.trim(), location.lat, location.lng, noise);
+      addThread(await postThread(draft.trim(), location.lat, location.lng, noise));
       draft = '';
+    } catch {
+      postError = true;
     } finally {
       posting = false;
     }
@@ -117,7 +203,9 @@
   // and a reply box. Other cards remain visible but dimmed (see CSS).
   async function openThread(thread) {
     activeThread = thread;
-    comments = await getComments(thread.id);
+    comments = [];
+    replyError = false;
+    await loadComments(thread.id);
     // Bring the focused card into a comfortable position so its replies are
     // visible without the user having to scroll immediately. `tick()` waits
     // for Svelte to flush the DOM so the expanded card actually exists before
@@ -133,6 +221,7 @@
     activeThread = null;
     comments = [];
     commentDraft = '';
+    replyError = false;
   }
 
   // Escape closes the focused thread — keeps parity with clicking outside.
@@ -143,9 +232,13 @@
   async function submitComment() {
     if (!commentDraft.trim() || posting) return;
     posting = true;
+    replyError = false;
+    const threadId = activeThread.id;
     try {
-      await postComment(activeThread.id, commentDraft.trim());
+      addComment(threadId, await postComment(threadId, commentDraft.trim()));
       commentDraft = '';
+    } catch {
+      replyError = true;
     } finally {
       posting = false;
     }
@@ -153,13 +246,14 @@
 
   async function onRadiusChange() {
     if (!location) return;
+    live?.sendArea();
     threads = await getFeed(location.lat, location.lng, radius);
-    ws?.send(JSON.stringify({ lat: location.lat, lng: location.lng, radius_km: radius }));
   }
 
   // Spanish-style elapsed time, e.g. "hace 3m". The "hace" prefix makes it
   // unambiguous that the number is time-since-post, not a time-of-day.
-  function timeAgo(ts) {
+  // _clockTick is a reactive dependency so ages keep counting while on screen.
+  function timeAgo(ts, _clockTick) {
     const diff = Math.floor(Date.now() / 1000 - ts);
     if (diff < 60) return `hace ${diff}s`;
     if (diff < 3600) return `hace ${Math.floor(diff / 60)}m`;
@@ -223,7 +317,8 @@
   }
 </script>
 
-<svelte:window on:keydown={handleGlobalKey} />
+<svelte:window on:keydown={handleGlobalKey} on:online={wake} />
+<svelte:document on:visibilitychange={wake} />
 
 <!-- Browser tab title for the home page: brand mark plus tagline, so a lone tab still reads as the app. -->
 <svelte:head>
@@ -266,6 +361,9 @@
           {#if posting}…{:else}<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>{/if}
         </button>
       </div>
+      {#if postError}
+        <p class="status error" role="alert">no se pudo publicar. intenta de nuevo.</p>
+      {/if}
     </div>
 
     {#if locationError}
@@ -302,7 +400,7 @@
             <p class="thread-content">{t.content}</p>
             <div class="thread-meta">
               <span>{t.comment_count} {t.comment_count === 1 ? 'respuesta' : 'respuestas'}</span>
-              <span>{timeAgo(t.created_at)}</span>
+              <span>{timeAgo(t.created_at, clockTick)}</span>
             </div>
 
             <!-- In the active card the expiry bar moves up to sit directly under
@@ -317,7 +415,7 @@
                 {#each comments as c}
                   <div class="comment">
                     <p>{c.content}</p>
-                    <span class="meta">{timeAgo(c.created_at)}</span>
+                    <span class="meta">{timeAgo(c.created_at, clockTick)}</span>
                   </div>
                 {/each}
               </div>
@@ -335,6 +433,9 @@
                 {#if posting}…{:else}<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 10 4 15 9 20"/><path d="M20 2v9a4 4 0 0 1-4 4H2"/></svg>{/if}
               </button>
             </div>
+            {#if replyError}
+              <p class="status error" role="alert">no se pudo responder. intenta de nuevo.</p>
+            {/if}
 
             <!-- LED stays at the bottom-right corner — it's a separate signal
                  ("about to expire") and benefits from being unmistakable. -->
@@ -354,7 +455,7 @@
             <p class="thread-content">{t.content}</p>
             <div class="thread-meta">
               <span>{t.comment_count} {t.comment_count === 1 ? 'respuesta' : 'respuestas'}</span>
-              <span>{timeAgo(t.created_at)}</span>
+              <span>{timeAgo(t.created_at, clockTick)}</span>
             </div>
             <div class="expiry-bar" style="width: {decayFraction(t, clockTick) * 100}%"></div>
             <div
