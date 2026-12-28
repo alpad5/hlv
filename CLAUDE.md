@@ -141,6 +141,7 @@ When adding new code or modifying existing code, both levels should be present w
 ## Planned features
 
 - Zone picker for people who block location: choose an area by hand and browse it read-only, so they can look around without sharing where they are.
+- Quoting replies: tap a reply to quote it, within the same thread only (quoting into a new thread would extend the text's life). Store the quoted reply's ID, not its text, so quotes can't be faked. One level, no nesting. Touches backend, frontend and `API.md`. Worth building once threads regularly get several replies.
 - Typography: reconsider font choice — current is DM Mono (monospace, fits the anonymous/terminal feel). Outfit was a strong proportional candidate worth revisiting if the app's personality shifts toward something warmer or more accessible.
 
 - Radius slider lower limit: consider dropping minimum from 1km → 0.5km for dense areas (0.5km steps). Tradeoff: the 300m Gaussian jitter means ~30% of posts from your immediate vicinity fall outside a 0.5km radius — users might see an empty feed in a crowded spot. Needs thought or a reduced sigma at small radii.
